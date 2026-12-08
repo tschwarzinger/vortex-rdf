@@ -47,17 +47,39 @@ impl ScanDriver {
     }
 
     /// The driver for a filter evaluated over every one of `splits` splits
-    /// (a count, a delete's rows, a `keep`'s pass): spawned from two splits
-    /// up, where a runtime runs, since each split's evaluation decodes and
-    /// compares its rows, work that keeps a worker busy for longer than
-    /// waking it takes; inline for one split, or with no runtime.
-    pub(crate) fn for_filter_evaluation(splits: usize) -> Self {
-        if splits < 2 || tokio::runtime::Handle::try_current().is_err() {
+    /// that select `rows` rows between them (a count, a delete's rows, a
+    /// `keep`'s pass): spawned from two splits up, where a runtime runs, since
+    /// each split's evaluation decodes and compares its rows, work that keeps
+    /// a worker busy for longer than waking it takes; inline for one split,
+    /// with no runtime, or for fewer than [`FILTER_SPAWN_MIN_ROWS`] rows, which
+    /// a handful of narrow splits select (a keep of a few located subjects):
+    /// there the hand-offs to the workers cost more than the evaluations.
+    pub(crate) fn for_filter_evaluation(splits: usize, rows: usize) -> Self {
+        if splits < 2
+            || rows < filter_spawn_min_rows()
+            || tokio::runtime::Handle::try_current().is_err()
+        {
             ScanDriver::Inline
         } else {
             ScanDriver::Spawned
         }
     }
+}
+
+/// Filter evaluations over fewer selected rows than this run inline
+/// ([`ScanDriver::for_filter_evaluation`]): a worker's wake-up and the
+/// result's hand-back cost tens of microseconds, about what evaluating this
+/// many rows costs.
+const FILTER_SPAWN_MIN_ROWS: usize = 32_768;
+
+/// The threshold [`ScanDriver::for_filter_evaluation`] applies:
+/// [`FILTER_SPAWN_MIN_ROWS`], or what a test forced on this thread.
+fn filter_spawn_min_rows() -> usize {
+    #[cfg(test)]
+    if let Some(rows) = crate::store::test_hooks::forced_filter_spawn_rows() {
+        return rows;
+    }
+    FILTER_SPAWN_MIN_ROWS
 }
 
 /// Row scans of up to this many splits run inline: at that size, waking the

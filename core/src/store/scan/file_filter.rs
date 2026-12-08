@@ -500,7 +500,8 @@ pub(crate) async fn kept_file_rows(
     #[cfg(test)]
     file.note(FileCounter::ColumnStreams, 1);
     let window = split_window();
-    let mut results = match ScanDriver::for_filter_evaluation(tasks.len()) {
+    let rows = selection.len(file.row_count() as usize);
+    let mut results = match ScanDriver::for_filter_evaluation(tasks.len(), rows) {
         ScanDriver::Inline => stream::iter(tasks).buffered(window).left_stream(),
         ScanDriver::Spawned => spawned_splits(tasks, window).right_stream(),
     };
@@ -532,7 +533,8 @@ where
     let splits = ranges.len();
     let tasks = filter_split_tasks(file, filter, &mask_selection, ranges, deleted)?;
     let concurrency = split_window();
-    let mut results = match ScanDriver::for_filter_evaluation(splits) {
+    let rows = selection.len(file.row_count() as usize);
+    let mut results = match ScanDriver::for_filter_evaluation(splits, rows) {
         ScanDriver::Inline => stream::iter(tasks)
             .buffer_unordered(concurrency)
             .left_stream(),

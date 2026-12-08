@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::store::scan::read_plan::MaskedRead;
-use crate::store::test_hooks::ForcedLimit;
+use crate::store::test_hooks::{ForcedFilterSpawnRows, ForcedLimit};
 
 /// Each of [`masks_probes`] on `file` against `memory`: a view with a pending
 /// filter whose one-shot code read chooses the probe's masked read once and
@@ -667,12 +667,28 @@ async fn test_masked_reads_skip_the_columns_the_filter_pins() {
     }
 }
 
+/// A filter evaluation over fewer selected rows than production spawns for
+/// stays on the calling thread, whatever its splits.
+#[tokio::test]
+async fn small_filter_evaluations_run_inline() {
+    let (_dir, path) = masks_file().await;
+    let file = VortexRdfStore::from_file(&path).await.unwrap();
+    for MasksProbe { shape, probe, .. } in masks_probes() {
+        let mut rec = Recorder::start();
+        file.count_probe(&probe).await.unwrap();
+        assert_eq!(rec.take_count(&Event::SplitSpawned), 0, "{shape}: count");
+    }
+}
+
 /// A count, a delete and a `keep` on the object column evaluate their
 /// pattern's filter over every split of the file, the splits spawned onto the
 /// runtime's workers rather than all evaluated on the calling thread, and
-/// answer as the in-memory store over the same quads does.
+/// answer as the in-memory store over the same quads does. The file is far
+/// smaller than the rows that production spawns for, so the threshold is
+/// forced to every evaluation.
 #[tokio::test]
 async fn test_whole_file_filter_evaluations_spawn_their_splits() {
+    let _spawn = ForcedFilterSpawnRows::set(0);
     let (_dir, path) = masks_file().await;
     let file = VortexRdfStore::from_file(&path).await.unwrap();
     let memory = built_store(masks_quads(), LayoutStrategy::Dictionary, vec![]).await;
