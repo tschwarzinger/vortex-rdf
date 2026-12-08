@@ -121,6 +121,9 @@ pub(crate) enum Event {
     /// A served file run its index did not locate read once by row index,
     /// its rows' child positions and row ids.
     ServedRunLocated,
+    /// A keep of a served run on its next sort key, located by bisection,
+    /// this many rows.
+    KeepLocatedInRun(usize),
     /// A stream's pending filter read by its masks, a split at a time.
     MasksFirstStream,
 
