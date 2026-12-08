@@ -20,12 +20,14 @@ use crate::error::Result;
 use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
 use crate::store::SortOrder;
-use crate::store::indexes::copy::CHILD_COLUMNS;
+use crate::store::indexes::copy::{CHILD_COLUMNS, CopyFamily};
 use crate::store::indexes::{COL_RID, LazyRowIds, base_row, get_or_try_init};
 use crate::store::persist::native_file::{ChildReader, NativeStoreFile};
 use crate::store::read::chunks::extract_codes;
 use crate::store::scan::file_exprs::eq_conjunction;
-use crate::store::scan::file_reads::{component_point_rows, component_point_values};
+use crate::store::scan::file_reads::{
+    POINT_KEEP_MAX_ROWS, component_point_rows, component_point_values,
+};
 use crate::store::scan::file_scans::read_all_rows;
 use crate::store::schema::{RowId, TermCode};
 use crate::store::view::selection::point_sized;
@@ -132,6 +134,11 @@ fn run_split_rows(range: &Range<u64>, workers: u64) -> usize {
         .div_ceil(2 * workers)
         .max(SERVE_SPLIT_MIN_ROWS) as usize
 }
+
+/// How many rows of a range one interval of a located keep must stand for,
+/// at least, for bisecting the range to beat testing every row of it: a
+/// bisection touches a few chunk probes, each some dozens of value reads.
+const LOCATED_KEEP_ROWS_PER_INTERVAL: u64 = 64;
 
 impl FileServePlan {
     /// A plan serving a file's index columns, decoded through `decode`, by a
@@ -401,6 +408,103 @@ impl FileServePlan {
                 })
             }
         })
+    }
+
+    /// The view's live rows whose `column` code lies in one of `intervals`
+    /// (ascending, disjoint code ranges), located rather than tested: when
+    /// the view covers a range of a located run and `column` is the child's
+    /// sort key after the run's constrained ones, the range is sorted by it,
+    /// so each interval's rows are one sub-range, bisected through the
+    /// column's cached chunk probes. Only the sub-ranges' rid columns are
+    /// read. `None` declines (kept rows, an unlocated run, another column,
+    /// more intervals than bisecting beats a pass over the range, or a chunk
+    /// that resolves no probe), for the caller to test every row.
+    pub(crate) async fn located_kept_rows(
+        &self,
+        file: &NativeStoreFile,
+        deleted: Option<&Mask>,
+        column: &'static str,
+        intervals: &[Range<TermCode>],
+    ) -> Result<Option<ServedRows>> {
+        let (Some(ServedSpan::Range(range)), Some(run)) = (self.span(), &self.run) else {
+            return Ok(None);
+        };
+        let Some(sort) = CopyFamily::sort_columns_of(self.child.name) else {
+            return Ok(None);
+        };
+        let bound = self.constraints.len();
+        let leads_unbound = sort.get(bound) == Some(&column)
+            && self
+                .constraints
+                .iter()
+                .all(|(name, _)| sort[..bound].contains(name));
+        // A bisection reads a few chunk probes; a pass reads the whole range.
+        let rows = range.end - range.start;
+        if !leads_unbound
+            || range.start < run.start
+            || range.end > run.end
+            || (intervals.len() as u64).saturating_mul(LOCATED_KEEP_ROWS_PER_INTERVAL) > rows
+        {
+            return Ok(None);
+        }
+        let Some(chunks) = file.component_column_chunks(self.child.name, column) else {
+            return Ok(None);
+        };
+        let (source, session) = (file.segment_source(), file.session());
+        let mut located: Vec<Range<u64>> = Vec::with_capacity(intervals.len());
+        let mut from = range.start;
+        for interval in intervals {
+            if from == range.end {
+                break;
+            }
+            let Some(lower) = chunks
+                .bounds_in(from..range.end, interval.start, &source, session)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let end = if interval.end - interval.start == 1 {
+                lower.end
+            } else {
+                match chunks
+                    .bounds_in(lower.start..range.end, interval.end, &source, session)
+                    .await?
+                {
+                    Some(upper) => upper.start,
+                    None => return Ok(None),
+                }
+            };
+            if lower.start < end {
+                located.push(lower.start..end);
+            }
+            from = end.max(lower.start);
+        }
+        let total: u64 = located.iter().map(|sub| sub.end - sub.start).sum();
+        observe!(KeepLocatedInRun(total as usize));
+        let mut positions: Vec<u64> = Vec::with_capacity(total as usize);
+        let mut rids: Vec<u64> = Vec::with_capacity(total as usize);
+        // Many short sub-ranges are read point by point, not by a scan each.
+        if total as usize <= POINT_KEEP_MAX_ROWS && located.len() > 1 {
+            let wanted: Buffer<u64> = located.iter().flat_map(|sub| sub.clone()).collect();
+            if !wanted.is_empty() {
+                let read = self.columns_at(file, &[COL_RID], &wanted).await?;
+                let read = extract_codes(read, &[COL_RID])?.remove(0);
+                positions.extend(wanted.iter().copied());
+                rids.extend(read.iter().copied());
+            }
+        } else {
+            for sub in located {
+                let read = self.range_columns(file, sub.clone(), &[COL_RID]).await?;
+                positions.extend(sub);
+                rids.extend(read[0].iter().copied());
+            }
+        }
+        let rows = positions.into_iter().zip(rids.into_iter().map(base_row));
+        Ok(Some(ServedRows::collect(
+            rows,
+            total as usize,
+            |(position, rid)| is_live(deleted, rid).then_some((position, rid)),
+        )))
     }
 
     /// The view's live rows where `holds` holds, in the child's order: what a

@@ -424,6 +424,12 @@ fn selection_split_ranges(
     selection: &RowSelection,
 ) -> Result<(Selection, Vec<Range<u64>>)> {
     let (mask_selection, bounds) = split_bounds(selection, file.row_count());
+    // Sparse ids span splits that hold none of them; such a split's mask is
+    // empty, but building and evaluating it costs a task all the same.
+    let ids = match selection {
+        RowSelection::Ids(ids) => Some(ids.as_slice()),
+        _ => None,
+    };
     let ranges = file
         .splits()?
         .iter()
@@ -431,6 +437,12 @@ fn selection_split_ranges(
             let start = split.start.max(bounds.start);
             let end = split.end.min(bounds.end);
             (start < end).then_some(start..end)
+        })
+        .filter(|range| {
+            ids.is_none_or(|ids| {
+                let first = ids.partition_point(|&id| id < range.start);
+                ids.get(first).is_some_and(|&id| id < range.end)
+            })
         })
         .collect();
     Ok((mask_selection, ranges))
@@ -500,7 +512,8 @@ pub(crate) async fn kept_file_rows(
     #[cfg(test)]
     file.note(FileCounter::ColumnStreams, 1);
     let window = split_window();
-    let mut results = match ScanDriver::for_filter_evaluation(tasks.len()) {
+    let rows = selection.len(file.row_count() as usize);
+    let mut results = match ScanDriver::for_filter_evaluation(tasks.len(), rows) {
         ScanDriver::Inline => stream::iter(tasks).buffered(window).left_stream(),
         ScanDriver::Spawned => spawned_splits(tasks, window).right_stream(),
     };
@@ -532,7 +545,8 @@ where
     let splits = ranges.len();
     let tasks = filter_split_tasks(file, filter, &mask_selection, ranges, deleted)?;
     let concurrency = split_window();
-    let mut results = match ScanDriver::for_filter_evaluation(splits) {
+    let rows = selection.len(file.row_count() as usize);
+    let mut results = match ScanDriver::for_filter_evaluation(splits, rows) {
         ScanDriver::Inline => stream::iter(tasks)
             .buffer_unordered(concurrency)
             .left_stream(),

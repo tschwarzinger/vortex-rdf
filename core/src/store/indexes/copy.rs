@@ -132,6 +132,15 @@ impl CopyFamily {
         CHILD_COLUMNS[self.key_order()[key]]
     }
 
+    /// The sort-key columns of the copy child named `child`, lead first;
+    /// `None` for a name no copy family persists.
+    pub(crate) fn sort_columns_of(child: &str) -> Option<[&'static str; 4]> {
+        [CopyFamily::Posg, CopyFamily::Ospg]
+            .into_iter()
+            .find(|family| family.identity().name == child)
+            .map(|family| std::array::from_fn(|key| family.key_column(key)))
+    }
+
     /// This family's quad comparator over term strings, in
     /// [`key_order`](Self::key_order), written out by hand as the hot
     /// comparator of the in-memory string sort.

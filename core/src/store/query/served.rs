@@ -177,6 +177,25 @@ impl<'a> Served<'a> {
         }
     }
 
+    /// The view's live rows whose `column` code `keep` admits, located in a
+    /// file run sorted by the column ([`FileServePlan::located_kept_rows`]);
+    /// `None` where it declines, for [`admitted`](Self::admitted) to test.
+    #[cfg(feature = "file-io")]
+    async fn located_kept(&self, column: QuadColumn, keep: &Keep) -> Result<Option<ServedRows>> {
+        let Backend::File { base, plan } = &self.backend else {
+            return Ok(None);
+        };
+        let intervals: Vec<std::ops::Range<TermCode>> = match keep {
+            Keep::Set(codes) => codes
+                .iter()
+                .map(|&code| code..code.saturating_add(1))
+                .collect(),
+            Keep::Range(lo, hi) => std::iter::once(*lo..*hi).collect(),
+        };
+        plan.located_kept_rows(&base.file, self.deleted(), column.name(), &intervals)
+            .await
+    }
+
     /// The view narrowed to `rows` (some of its live rows), served: its plan
     /// over the span they cover, its ids theirs in the index's order (a
     /// range's its plan's: a slice of the run's in memory, read on first need
@@ -354,6 +373,10 @@ impl VortexRdfStore {
         let rows = served.span_len().await?;
         if rows == 0 {
             return Ok(Some(self.empty_view()));
+        }
+        #[cfg(feature = "file-io")]
+        if let Some(kept) = served.located_kept(column, keep).await? {
+            return self.served_kept(&served, kept).map(Some);
         }
         let test = keep.test(rows);
         let Some(kept) = served.admitted(column, |code| test.admits(code)).await? else {

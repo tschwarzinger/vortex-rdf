@@ -151,6 +151,10 @@ override_hook! {
     /// and spawn above it, in place of the production limit.
     SPLIT_LIMIT: usize, forced_split_limit, ForcedLimit;
 
+    /// While alive, this thread's filter evaluations spawn their splits from
+    /// `rows` selected rows up, in place of the production threshold.
+    FILTER_SPAWN_ROWS: usize, forced_filter_spawn_rows, ForcedFilterSpawnRows;
+
     /// While alive, this thread's in-memory chunk streams (`quads`,
     /// `shared_quad_chunks`, the N-Triples/N-Quads export) hold at most
     /// `rows` rows a chunk, in place of the production cap.
